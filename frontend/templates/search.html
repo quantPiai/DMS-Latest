@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Search Invoices - Invoice DMS</title>
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+    <nav class="navbar">
+        <div class="container">
+            <h1 class="logo">📄 Invoice DMS</h1>
+            <ul class="nav-menu">
+                <li><a href="/upload">Upload Invoices</a></li>
+                <li><a href="/search">Search Invoices</a></li>
+            </ul>
+        </div>
+    </nav>
+
+    <div class="container">
+        <div class="page-header">
+            <h1>Search Invoices</h1>
+            <p>Search invoices using AI-powered semantic search and RAG</p>
+        </div>
+
+        <div class="search-section">
+            <div class="search-tabs">
+                <button class="tab-btn active" data-tab="semantic">Semantic Search</button>
+                <button class="tab-btn" data-tab="ask">Ask Question</button>
+            </div>
+
+            <!-- Semantic Search Tab -->
+            <div id="semantic-tab" class="tab-content active">
+                <div class="search-box">
+                    <input 
+                        type="text" 
+                        id="searchQuery" 
+                        placeholder="Search invoices... (e.g., 'invoices from Acme Corp' or 'invoices over $5000')"
+                        class="search-input"
+                    >
+                    <button id="searchBtn" class="btn btn-primary">Search</button>
+                </div>
+
+                <div class="filters">
+                    <label>
+                        Top Results:
+                        <input type="number" id="topK" min="1" max="20" value="5">
+                    </label>
+                    <label>
+                        Similarity Threshold:
+                        <input type="range" id="threshold" min="0" max="1" step="0.1" value="0.5">
+                        <span id="thresholdValue">0.5</span>
+                    </label>
+                </div>
+            </div>
+
+            <!-- Ask Question Tab -->
+            <div id="ask-tab" class="tab-content">
+                <div class="search-box">
+                    <textarea 
+                        id="questionQuery" 
+                        placeholder="Ask a question about your invoices... (e.g., 'What is the total amount of invoices from vendor X?')"
+                        class="search-input"
+                        rows="3"
+                    ></textarea>
+                    <button id="askBtn" class="btn btn-primary">Ask Question</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Loading State -->
+        <div id="loadingState" class="loading hidden">
+            <div class="spinner"></div>
+            <p>Processing your request...</p>
+        </div>
+
+        <!-- Search Results -->
+        <div id="resultsSection" class="results-section hidden">
+            <h2>Search Results</h2>
+            <div id="resultsList" class="results-grid"></div>
+        </div>
+
+        <!-- Question Answer -->
+        <div id="answerSection" class="answer-section hidden">
+            <div class="answer-box">
+                <h3>Answer</h3>
+                <p id="answerText"></p>
+            </div>
+            <div class="sources-box">
+                <h3>Sources</h3>
+                <div id="sourcesList" class="results-grid"></div>
+            </div>
+        </div>
+
+        <!-- Status Messages -->
+        <div id="statusMessage" class="status-message"></div>
+    </div>
+
+    <script src="/static/search.js"></script>
+</body>
+</html>

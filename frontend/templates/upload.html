@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Upload Invoices - Invoice DMS</title>
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+    <nav class="navbar">
+        <div class="container">
+            <h1 class="logo">📄 Invoice DMS</h1>
+            <ul class="nav-menu">
+                <li><a href="/upload">Upload Invoices</a></li>
+                <li><a href="/search">Search Invoices</a></li>
+            </ul>
+        </div>
+    </nav>
+
+    <div class="container">
+        <div class="page-header">
+            <h1>Upload Invoices</h1>
+            <p>Upload PDF invoices for processing. OCR will extract data automatically.</p>
+        </div>
+
+        <div class="upload-section">
+            <div class="upload-area" id="uploadArea">
+                <svg class="upload-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                    <polyline points="17 8 12 3 7 8"></polyline>
+                    <line x1="12" y1="3" x2="12" y2="15"></line>
+                </svg>
+                <h3>Drag and drop your PDF invoices here</h3>
+                <p>or click to select files</p>
+                <input type="file" id="fileInput" accept=".pdf" multiple hidden>
+            </div>
+
+            <div id="fileList" class="file-list"></div>
+
+            <button id="uploadBtn" class="btn btn-primary" disabled>Upload Selected Files</button>
+        </div>
+
+        <div id="uploadStatus" class="status-message"></div>
+
+        <div class="uploaded-invoices">
+            <h2>Recently Uploaded Invoices</h2>
+            <div id="invoicesList" class="invoices-grid"></div>
+        </div>
+    </div>
+
+    <script src="/static/upload.js"></script>
+</body>
+</html>

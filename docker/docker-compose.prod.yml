@@ -1,0 +1,79 @@
+# Production Docker Compose for Invoice DMS
+
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres-prod:
+    image: postgres:15-alpine
+    container_name: dms-postgres-prod
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: dms_prod
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data_prod:/var/lib/postgresql/data
+      - ./config/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - dms-network
+    restart: unless-stopped
+
+  # Ollama LLM Service
+  ollama-prod:
+    image: ollama/ollama:latest
+    container_name: dms-ollama-prod
+    ports:
+      - "11434:11434"
+    environment:
+      - OLLAMA_HOST=0.0.0.0:11434
+    volumes:
+      - ollama_data_prod:/root/.ollama
+    networks:
+      - dms-network
+    restart: unless-stopped
+
+  # FastAPI Application
+  app-prod:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.prod
+    container_name: dms-app-prod
+    environment:
+      ENV: production
+      DEBUG: "false"
+      DB_HOST: postgres-prod
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: dms_prod
+      OLLAMA_BASE_URL: http://ollama-prod:11434
+      OLLAMA_MODEL: mistral
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./uploads:/app/uploads
+      - ./logs:/app/logs
+    depends_on:
+      postgres-prod:
+        condition: service_healthy
+      ollama-prod:
+        condition: service_started
+    command: python -m uvicorn app:app --host 0.0.0.0 --port 8000
+    networks:
+      - dms-network
+    restart: unless-stopped
+
+volumes:
+  postgres_data_prod:
+  ollama_data_prod:
+
+networks:
+  dms-network:
+    driver: bridge
