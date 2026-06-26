@@ -11,6 +11,8 @@ from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain.schema import Document
 import numpy as np
 from config.settings import get_settings
+from plugins.plugin_manager.manager import PluginManager
+from plugins.vector.ollama_vector_plugin import OllamaVectorPlugin
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -18,28 +20,41 @@ settings = get_settings()
 
 class InvoiceEmbeddings:
     """Generate embeddings for invoice data using Ollama"""
-    
+
     def __init__(self):
-        """Initialize embeddings with Ollama"""
-        self.embeddings = OllamaEmbeddings(
+
+        self.plugin_manager = PluginManager()
+
+        vector_plugin = OllamaVectorPlugin(
             base_url=settings.OLLAMA_BASE_URL,
             model=settings.EMBEDDING_MODEL,
         )
+
+        self.plugin_manager.register_vector(
+            "ollama",
+            vector_plugin
+        )
     
     def embed_text(self, text: str) -> List[float]:
-        """Generate embedding for text"""
         try:
-            embedding = self.embeddings.embed_query(text)
+            plugin = self.plugin_manager.get_vector("ollama")
+            embedding = plugin.generate_embedding(text)
             return embedding
         except Exception as e:
             logger.error(f"Error generating embedding: {e}")
             raise
     
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        """Generate embeddings for multiple documents"""
         try:
-            embeddings = self.embeddings.embed_documents(texts)
+            plugin = self.plugin_manager.get_vector("ollama")
+
+            embeddings = [
+                plugin.generate_embedding(text)
+                for text in texts
+            ]
+
             return embeddings
+
         except Exception as e:
             logger.error(f"Error generating document embeddings: {e}")
             raise
@@ -112,22 +127,29 @@ class InvoiceRAG:
             query_embedding_str = "[" + ",".join(map(str, query_embedding)) + "]"
             
             # Query similar invoices using pgvector
-            from sqlalchemy import text, cast, Float
-            from config.database import Invoice
-            
-            # Use pgvector similarity operator <->
+            # Query similar invoices using pgvector
+            from sqlalchemy import text
+
             sql_query = text("""
-SELECT id, invoice_number, vendor_name, invoice_date,
-       total_amount, currency, extracted_text
+SELECT
+    id,
+    invoice_number,
+    vendor_name,
+    invoice_date,
+    total_amount,
+    currency,
+    extracted_text,
+    1 - (text_embedding <=> CAST(:embedding AS vector)) AS similarity
 FROM invoices
-WHERE LOWER(extracted_text) LIKE LOWER(:search_text)
+WHERE text_embedding IS NOT NULL
+ORDER BY text_embedding <=> CAST(:embedding AS vector)
 LIMIT :top_k
 """)
-            
+
             results = db_session.execute(
                 sql_query,
                 {
-                    "search_text": f"%{query}%",
+                    "embedding": query_embedding_str,
                     "top_k": top_k
                 }
             ).fetchall()

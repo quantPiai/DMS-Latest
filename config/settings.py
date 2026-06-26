@@ -19,10 +19,10 @@ class Settings(BaseSettings):
     
     # Database
     DB_HOST: str = "localhost"
-    DB_PORT: int = 5433
+    DB_PORT: int = 5432
     DB_USER: str = "postgres"
-    DB_PASSWORD: str = "hima884"
-    DB_NAME: str = "dms_dev"
+    DB_PASSWORD: str = "Manju8696"
+    DB_NAME: str = "testdb"
     
     # Connection string
     @property

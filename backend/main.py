@@ -33,6 +33,15 @@ logger = logging.getLogger(__name__)
 
 settings = get_settings()
 
+# Initialize plugins
+from plugins.plugin_manager.manager import PluginManager
+
+plugin_manager = PluginManager()
+
+# Initialize processors
+doc_processor = DocumentProcessor()
+rag_pipeline = InvoiceRAG()
+
 # Initialize components
 doc_processor = DocumentProcessor()
 rag_pipeline = InvoiceRAG()
@@ -112,7 +121,20 @@ async def upload_invoice(
             f.write(content)
         
         logger.info(f"Processing invoice: {file.filename}")
-        
+        # Antivirus Scan
+        from plugins.plugin_manager.manager import PluginManager
+
+        plugin_manager = PluginManager()
+
+        antivirus = plugin_manager.get_antivirus()
+
+        scan_result = antivirus.scan_file(file_path)
+
+        if not scan_result["safe"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Threat detected: {scan_result['threat']}"
+            )
         # Process invoice
         invoice_data = doc_processor.process_invoice(file_path)
         

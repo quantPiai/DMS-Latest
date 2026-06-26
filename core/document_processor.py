@@ -40,8 +40,7 @@ class DocumentProcessor:
             logger.info(f"Processing PDF: {pdf_path}")
             
             # Convert PDF to images
-            images = convert_from_path(pdf_path, dpi=300,poppler_path=r"C:\Users\chhim\Downloads\poppler-windows-26.02.0-0\poppler-26.02.0\Library\bin"
-)
+            images = convert_from_path(pdf_path, dpi=300)
             extracted_text = ""
             
             # Extract text from each page
