@@ -13,9 +13,10 @@ from datetime import datetime
 from typing import List, Optional
 
 from config.settings import get_settings
-from config.database import get_db, init_db, create_vector_extension, Invoice
+from config.database import get_db, init_db, create_vector_extension, migrate_add_mapping_columns, Invoice
 from core.document_processor import DocumentProcessor
 from core.rag_pipeline import InvoiceRAG
+from core.mapping_engine import map_invoice_with_lineage
 from backend.schemas import (
     InvoiceResponse,
     InvoiceCreate,
@@ -46,6 +47,7 @@ async def lifespan(app: FastAPI):
     try:
         create_vector_extension()
         init_db()
+        migrate_add_mapping_columns()
         logger.info("Database initialized successfully")
     except Exception as e:
         logger.warning(f"Database initialization note: {e}")
@@ -97,87 +99,166 @@ async def upload_invoice(
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
-    """Upload and process invoice PDF"""
+    """
+    4-step pipeline:
+      Step 1 — OCR  : PDF → raw text  (Tesseract)
+      Step 2 — AI   : text → standard nested ExtractionSchema  (Mistral LLM)
+      Step 3 — MAP  : ExtractionSchema → flat DB record  (MappingEngine)
+      Step 4 — STORE: flat record → PostgreSQL invoices table
+    """
     try:
         if not file.filename.endswith('.pdf'):
-            raise HTTPException(
-                status_code=400,
-                detail="Only PDF files are allowed"
-            )
-        
-        # Save file temporarily
+            raise HTTPException(status_code=400, detail="Only PDF files are allowed")
+
         file_path = os.path.join(settings.UPLOAD_DIR, file.filename)
         with open(file_path, 'wb') as f:
-            content = await file.read()
-            f.write(content)
-        
+            f.write(await file.read())
+
         logger.info(f"Processing invoice: {file.filename}")
-        
-        # Process invoice
+
+        # ── Step 1 + 2: OCR → LLM → standard ExtractionSchema ────────────
+        # invoice_data is a nested dict conforming to ExtractionSchema
         invoice_data = doc_processor.process_invoice(file_path)
-        
-        # Generate embedding
-        embedding = rag_pipeline.generate_invoice_embedding(invoice_data)
-        # Check if invoice already exists
-        existing_invoice = db.query(Invoice).filter(
-            Invoice.invoice_number == invoice_data.get("invoice_number")
+
+        # Convenience accessors into the nested schema
+        inv     = invoice_data.get("invoice",  {})
+        vendor  = invoice_data.get("vendor",   {})
+        amounts = invoice_data.get("amounts",  {})
+        v_contact = vendor.get("contact", {})
+
+        # ── Step 3: Mapping Engine ─────────────────────────────────────────
+        # Engine reads dot-path source_fields directly against invoice_data
+        mapping_result = map_invoice_with_lineage(invoice_data, db_session=db)
+        mapped = mapping_result.target_record
+        logger.info(
+            "Mapping engine: status=%s errors=%d warnings=%d duration=%.1fms",
+            mapping_result.status.value,
+            mapping_result.error_count,
+            mapping_result.warning_count,
+            mapping_result.duration_ms,
+        )
+
+        # ── Step 3b: Vector embedding ──────────────────────────────────────
+        # Build a flat summary for the embedding model
+        embedding_input = {
+            "invoice_number": inv.get("number"),
+            "invoice_date":   inv.get("date"),
+            "vendor_name":    vendor.get("name"),
+            "total_amount":   amounts.get("total"),
+            "currency":       inv.get("currency"),
+            "extracted_text": invoice_data.get("extracted_text", ""),
+        }
+        embedding = rag_pipeline.generate_invoice_embedding(embedding_input)
+
+        # ── Step 4: Persist ────────────────────────────────────────────────
+        invoice_number = mapped.get("invoice_number") or inv.get("number") or f"INV-{datetime.utcnow().timestamp()}"
+
+        existing = db.query(Invoice).filter(
+            Invoice.invoice_number == invoice_number
         ).first()
 
-        if existing_invoice:
+        # Parse invoice_date safely
+        raw_date = mapped.get("invoice_date") or inv.get("date")
+        try:
+            invoice_date = datetime.fromisoformat(raw_date) if raw_date else datetime.utcnow()
+        except ValueError:
+            invoice_date = datetime.utcnow()
 
-            existing_invoice.vendor_name = invoice_data.get("vendor_name")
-            existing_invoice.vendor_address = invoice_data.get("vendor_address")
-            existing_invoice.vendor_email = invoice_data.get("vendor_email")
-            existing_invoice.vendor_phone = invoice_data.get("vendor_phone")
-            existing_invoice.total_amount = invoice_data.get("total_amount")
-            existing_invoice.currency = invoice_data.get("currency")
-            existing_invoice.line_items = invoice_data.get("line_items")
-            existing_invoice.extracted_text = invoice_data.get("extracted_text")
-            existing_invoice.processed_at = datetime.utcnow()
+        if existing:
+            existing.vendor_name    = mapped.get("vendor_name")    or vendor.get("name")
+            existing.vendor_address = mapped.get("vendor_address")
+            existing.vendor_email   = v_contact.get("email")
+            existing.vendor_phone   = v_contact.get("phone")
+            existing.total_amount   = amounts.get("total")
+            existing.currency       = mapped.get("currency", "USD")
+            existing.line_items     = invoice_data.get("line_items", [])
+            existing.extracted_text = invoice_data.get("extracted_text")
+            existing.processed_at   = datetime.utcnow()
+            # Mapping columns
+            existing.quantpi_filename       = mapped.get("quantpi_filename")
+            existing.total_amount_inr       = mapped.get("total_amount_inr")
+            existing.vendor_contact_name    = mapped.get("vendor_contact_name")
+            existing.amount_category        = mapped.get("amount_category")
+            existing.effective_tax_rate_pct = mapped.get("effective_tax_rate_pct")
+            existing.invoice_ref            = mapped.get("invoice_ref")
+            existing.total_tax              = mapped.get("total_tax")
+            existing.grand_total            = mapped.get("grand_total")
+            existing.net_amount             = mapped.get("net_amount")
+            existing.payment_days           = mapped.get("payment_days")
+            existing.vendor_gstin           = mapped.get("vendor_gstin")
+            existing.payment_terms          = mapped.get("payment_terms")
+            existing.mapping_lineage        = mapping_result.to_dict()
 
             db.commit()
-            db.refresh(existing_invoice)
+            db.refresh(existing)
 
             return {
-                "id": existing_invoice.id,
-                "message": "Existing invoice updated successfully",
-                "invoice_number": existing_invoice.invoice_number,
-                "vendor_name": existing_invoice.vendor_name,
-                "total_amount": existing_invoice.total_amount,
+                "id":             existing.id,
+                "message":        "Invoice updated successfully",
+                "invoice_number": existing.invoice_number,
+                "vendor_name":    existing.vendor_name,
+                "total_amount":   existing.total_amount,
+                "amount_category":        existing.amount_category,
+                "total_amount_inr":       float(existing.total_amount_inr or 0),
+                "effective_tax_rate_pct": float(existing.effective_tax_rate_pct or 0),
+                "grand_total":            float(existing.grand_total or 0),
+                "payment_days":           existing.payment_days,
+                "quantpi_filename":       existing.quantpi_filename,
+                "mapping_status":         mapping_result.status.value,
             }
-        
-        # Save to database
+
         invoice = Invoice(
-            file_name=invoice_data.get("file_name"),
-            invoice_number=invoice_data.get("invoice_number", f"INV-{datetime.utcnow().timestamp()}"),
-            invoice_date=datetime.fromisoformat(invoice_data["invoice_date"]) if invoice_data.get("invoice_date") else datetime.utcnow(),
-            vendor_name=invoice_data.get("vendor_name"),
-            vendor_address=invoice_data.get("vendor_address"),
-            vendor_email=invoice_data.get("vendor_email"),
-            vendor_phone=invoice_data.get("vendor_phone"),
-            total_amount=invoice_data.get("total_amount"),
-            currency=invoice_data.get("currency", "USD"),
-            line_items=invoice_data.get("line_items", []),
-            extracted_text=invoice_data.get("extracted_text"),
-            metadata=invoice_data,
-            text_embedding=embedding,
-            processed_at=datetime.utcnow()
+            file_name      = invoice_data.get("file_name"),
+            invoice_number = invoice_number,
+            invoice_date   = invoice_date,
+            vendor_name    = mapped.get("vendor_name")    or vendor.get("name"),
+            vendor_address = mapped.get("vendor_address"),
+            vendor_email   = v_contact.get("email"),
+            vendor_phone   = v_contact.get("phone"),
+            total_amount   = amounts.get("total"),
+            currency       = mapped.get("currency", "USD"),
+            line_items     = invoice_data.get("line_items", []),
+            extracted_text = invoice_data.get("extracted_text"),
+            invoice_metadata = invoice_data,
+            text_embedding = embedding,
+            processed_at   = datetime.utcnow(),
+            # Mapping-engine enriched columns
+            quantpi_filename       = mapped.get("quantpi_filename"),
+            total_amount_inr       = mapped.get("total_amount_inr"),
+            vendor_contact_name    = mapped.get("vendor_contact_name"),
+            amount_category        = mapped.get("amount_category"),
+            effective_tax_rate_pct = mapped.get("effective_tax_rate_pct"),
+            invoice_ref            = mapped.get("invoice_ref"),
+            total_tax              = mapped.get("total_tax"),
+            grand_total            = mapped.get("grand_total"),
+            net_amount             = mapped.get("net_amount"),
+            payment_days           = mapped.get("payment_days"),
+            vendor_gstin           = mapped.get("vendor_gstin"),
+            payment_terms          = mapped.get("payment_terms"),
+            mapping_lineage        = mapping_result.to_dict(),
         )
-        
+
         db.add(invoice)
         db.commit()
         db.refresh(invoice)
-        
-        logger.info(f"Invoice saved successfully: {invoice.id}")
-        
+
+        logger.info(f"Invoice saved: id={invoice.id} number={invoice.invoice_number}")
+
         return {
-            "id": invoice.id,
-            "message": "Invoice processed and saved successfully",
+            "id":             invoice.id,
+            "message":        "Invoice processed and saved successfully",
             "invoice_number": invoice.invoice_number,
-            "vendor_name": invoice.vendor_name,
-            "total_amount": invoice.total_amount,
+            "vendor_name":    invoice.vendor_name,
+            "total_amount":   invoice.total_amount,
+            "amount_category":        invoice.amount_category,
+            "total_amount_inr":       float(invoice.total_amount_inr or 0),
+            "effective_tax_rate_pct": float(invoice.effective_tax_rate_pct or 0),
+            "grand_total":            float(invoice.grand_total or 0),
+            "payment_days":           invoice.payment_days,
+            "quantpi_filename":       invoice.quantpi_filename,
+            "mapping_status":         mapping_result.status.value,
         }
-    
+
     except Exception as e:
         logger.error(f"Error uploading invoice: {e}")
         raise HTTPException(status_code=500, detail=str(e))

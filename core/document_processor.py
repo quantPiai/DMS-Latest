@@ -40,7 +40,7 @@ class DocumentProcessor:
             logger.info(f"Processing PDF: {pdf_path}")
             
             # Convert PDF to images
-            images = convert_from_path(pdf_path, dpi=300,poppler_path=r"C:\Users\chhim\Downloads\poppler-windows-26.02.0-0\poppler-26.02.0\Library\bin"
+            images = convert_from_path(pdf_path, dpi=300
 )
             extracted_text = ""
             
@@ -58,21 +58,8 @@ class DocumentProcessor:
             raise
 
     def extract_invoice_with_llm(self, text: str):
-
-        prompt = f"""
-    Extract invoice information from the text below.
-
-    Return ONLY valid JSON.
-
-    {{
-        "vendor_name": "",
-        "invoice_number": "",
-        "total_amount": 0
-    }}
-
-    Invoice Text:
-    {text}
-    """
+        from core.extraction_schema import EXTRACTION_PROMPT_TEMPLATE
+        prompt = EXTRACTION_PROMPT_TEMPLATE.format(text=text)
 
         response = requests.post(
             "http://localhost:11434/api/generate",
@@ -81,7 +68,7 @@ class DocumentProcessor:
                 "prompt": prompt,
                 "stream": False
             },
-            timeout=120
+            timeout=10000
         )
 
         raw_output = response.json()["response"]
@@ -92,52 +79,69 @@ class DocumentProcessor:
 
         return raw_output
     def parse_invoice_data(self, extracted_text: str) -> Dict[str, Any]:
-        """Parse extracted text to structured invoice data"""
+        """
+        Step 2 — AI Extraction.
+        Calls the LLM with the standard extraction prompt and returns a
+        normalised nested dict conforming to InvoiceExtractionSchema.
+        Falls back to regex extraction if the LLM fails.
+        """
+        from core.extraction_schema import normalise_extraction
+
+        llm_json: Dict[str, Any] = {}
+
         try:
             raw_output = self.extract_invoice_with_llm(extracted_text)
 
-            json_match = re.search(
-                r'\{.*\}',
-                raw_output,
-                re.DOTALL
-            )
-
+            json_match = re.search(r'\{.*\}', raw_output, re.DOTALL)
             if not json_match:
-                raise Exception("No JSON found from Mistral")
+                raise ValueError("No JSON block found in LLM output")
 
-            llm_data = json.loads(
-                json_match.group()
-            )
-            print("LLM RESULT =", llm_data)
+            llm_json = json.loads(json_match.group())
+            print("LLM EXTRACTION =", json.dumps(llm_json, indent=2))
 
-            invoice_number = llm_data.get("invoice_number")
-            vendor_name = llm_data.get("vendor_name")
-
-            total_amount = float(
-                str(llm_data.get("total_amount"))
-                .replace("$", "")
-                .replace(",", "")
-            )
-    
         except Exception as e:
-            print("LLM Extraction Failed:", e)
+            print(f"LLM Extraction Failed ({e}) — falling back to regex")
 
-            invoice_number = self._extract_invoice_number(extracted_text)
-            vendor_name = self._extract_vendor_name(extracted_text)
-            total_amount = self._extract_total_amount(extracted_text)
+            # Build a schema-shaped dict from regex extractors so
+            # normalise_extraction can fill the same standard structure.
+            llm_json = {
+                "invoice": {
+                    "number":   self._extract_invoice_number(extracted_text),
+                    "date":     self._extract_invoice_date(extracted_text),
+                    "due_date": self._extract_due_date(extracted_text),
+                    "currency": self._extract_currency(extracted_text),
+                },
+                "vendor": {
+                    "name":  self._extract_vendor_name(extracted_text),
+                    "gstin": None,
+                    "address": {
+                        "street":      self._extract_vendor_address(extracted_text),
+                        "suite":       None,
+                        "city":        None,
+                        "state":       None,
+                        "postal_code": None,
+                        "country":     None,
+                    },
+                    "contact": {
+                        "email": self._extract_vendor_email(extracted_text),
+                        "phone": self._extract_vendor_phone(extracted_text),
+                    },
+                },
+                "customer": {},
+                "amounts": {
+                    "subtotal": self._extract_subtotal(extracted_text)   or 0,
+                    "tax":      self._extract_tax_amount(extracted_text) or 0,
+                    "discount": self._extract_discount(extracted_text)   or 0,
+                    "total":    self._extract_total_amount(extracted_text) or 0,
+                    "tax_rate": None,
+                },
+                "payment": {
+                    "terms": self._extract_payment_terms(extracted_text),
+                },
+                "line_items": self._extract_line_items(extracted_text),
+            }
 
-        invoice_data = {
-            "invoice_number": invoice_number,
-            "invoice_date": self._extract_invoice_date(extracted_text),
-            "vendor_name": vendor_name,
-            "vendor_address": self._extract_vendor_address(extracted_text),
-            "vendor_email": self._extract_vendor_email(extracted_text),
-            "vendor_phone": self._extract_vendor_phone(extracted_text),
-            "total_amount": total_amount,
-            "currency": self._extract_currency(extracted_text),
-            "line_items": self._extract_line_items(extracted_text),
-        }
-        return invoice_data
+        return normalise_extraction(llm_json)
     
     def _extract_invoice_number(self, text: str) -> str:
         patterns = [
@@ -320,6 +324,127 @@ class DocumentProcessor:
                 return match.group(1).upper()
         return "USD"
     
+    def _extract_due_date(self, text: str) -> Optional[str]:
+        """Extract payment due date — distinct from invoice date."""
+        patterns = [
+            r'(?:Due\s*Date|Payment\s*Due|Due\s*By|Due)[\s:\.]*([A-Za-z]+\s+\d{1,2},?\s+\d{4})',
+            r'(?:Due\s*Date|Payment\s*Due|Due\s*By|Due)[\s:\.]*(\d{1,2}[-/]\d{1,2}[-/]\d{2,4})',
+            r'Due[:\s]+([A-Za-z]+\s+\d{1,2},?\s+\d{4})',
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, text, re.IGNORECASE)
+            if match:
+                raw = match.group(1).strip()
+                return self._normalise_date(raw)
+        return None
+
+    def _extract_invoice_date(self, text: str) -> Optional[str]:
+        """Extract invoice / issue date."""
+        patterns = [
+            r'(?:Invoice\s*Date|Date\s*Issued|Issue\s*Date|Date)[\s:\.]*([A-Za-z]+\s+\d{1,2},?\s+\d{4})',
+            r'(?:Invoice\s*Date|Date\s*Issued|Issue\s*Date|Date)[\s:\.]*(\d{1,2}[-/]\d{1,2}[-/]\d{2,4})',
+            r'(\d{1,2}[-/]\d{1,2}[-/]\d{2,4})',
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, text, re.IGNORECASE)
+            if match:
+                raw = match.group(1).strip()
+                return self._normalise_date(raw)
+        return None
+
+    @staticmethod
+    def _normalise_date(raw: str) -> Optional[str]:
+        """Convert a variety of date strings → ISO-8601 YYYY-MM-DD."""
+        import calendar
+        month_map = {m.lower(): i for i, m in enumerate(calendar.month_name) if m}
+        month_map.update({m.lower(): i for i, m in enumerate(calendar.month_abbr) if m})
+
+        # "March 03, 2026" or "March 3 2026"
+        m = re.match(
+            r'([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})', raw
+        )
+        if m:
+            mon = month_map.get(m.group(1).lower())
+            if mon:
+                return f"{m.group(3)}-{mon:02d}-{int(m.group(2)):02d}"
+
+        # numeric formats
+        for fmt in ("%m/%d/%Y", "%d/%m/%Y", "%m-%d-%Y", "%d-%m-%Y",
+                    "%m/%d/%y", "%d/%m/%y"):
+            try:
+                return datetime.strptime(raw, fmt).strftime("%Y-%m-%d")
+            except ValueError:
+                pass
+        return raw  # return as-is if nothing matched
+
+    def _extract_subtotal(self, text: str) -> Optional[float]:
+        """Extract subtotal (before tax/discount)."""
+        patterns = [
+            r'Sub[-\s]?Total[\s:]*\$?\s*([\d,]+\.\d{2})',
+            r'Subtotal[\s:]*\$?\s*([\d,]+\.\d{2})',
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, text, re.IGNORECASE)
+            if match:
+                try:
+                    return float(match.group(1).replace(",", ""))
+                except ValueError:
+                    pass
+        return None
+
+    def _extract_tax_amount(self, text: str) -> Optional[float]:
+        """Extract tax / GST / VAT amount as a float."""
+        patterns = [
+            r'Tax\s*\([\d.]+%\)[\s:]*\$?\s*([\d,]+\.\d{2})',
+            r'GST[\s:]*\$?\s*([\d,]+\.\d{2})',
+            r'VAT[\s:]*\$?\s*([\d,]+\.\d{2})',
+            r'Tax[\s:]*\$?\s*([\d,]+\.\d{2})',
+            r'HST[\s:]*\$?\s*([\d,]+\.\d{2})',
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, text, re.IGNORECASE)
+            if match:
+                try:
+                    return float(match.group(1).replace(",", ""))
+                except ValueError:
+                    pass
+        return None
+
+    def _extract_discount(self, text: str) -> Optional[float]:
+        """Extract discount amount as a positive float."""
+        patterns = [
+            r'Discount\s*\([\d.]+%\)[\s:]*-?\$?\s*([\d,]+\.\d{2})',
+            r'Discount[\s:]*-?\$?\s*([\d,]+\.\d{2})',
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, text, re.IGNORECASE)
+            if match:
+                try:
+                    return abs(float(match.group(1).replace(",", "")))
+                except ValueError:
+                    pass
+        return None
+
+    def _extract_payment_terms(self, text: str) -> Optional[str]:
+        """Extract payment terms e.g. 'Net 30', 'Due on receipt'."""
+        patterns = [
+            r'(?:Payment\s*Terms?|Terms?)[\s:]*([^\n]{3,40})',
+            r'\b(Net\s*\d+)\b',
+            r'\b(Due\s+on\s+[Rr]eceipt)\b',
+            r'\b(Immediate(?:ly)?)\b',
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, text, re.IGNORECASE)
+            if match:
+                val = match.group(1).strip().rstrip(".")
+                # Ignore lines that are just filler
+                if len(val) <= 40 and not any(
+                    w in val.lower()
+                    for w in ("wire", "bank", "routing", "ach", "account")
+                ):
+                    return val
+        return None
+
     def _extract_line_items(self, text: str) -> List[Dict[str, Any]]:
         """Extract line items from invoice"""
         line_items = []
@@ -344,23 +469,30 @@ class DocumentProcessor:
         return line_items if line_items else []
     
     def process_invoice(self, pdf_path: str) -> Dict[str, Any]:
-        """Complete invoice processing pipeline"""
+        """
+        Complete invoice processing pipeline.
+        Returns a standard nested ExtractionSchema dict.
+        """
         try:
-            # Extract text
             extracted_text = self.extract_text_from_pdf(pdf_path)
             print("\n========== OCR TEXT ==========")
             print(extracted_text)
             print("==============================\n")
-            
-            # Parse to structured data
+
+            file_name = os.path.basename(pdf_path)
+
+            # parse_invoice_data returns the normalised nested schema dict
+            from core.extraction_schema import normalise_extraction
             invoice_data = self.parse_invoice_data(extracted_text)
+
+            # Attach extraction metadata — stored separately, not mixed into schema
+            invoice_data["file_name"]      = file_name
             invoice_data["extracted_text"] = extracted_text
-            invoice_data["file_name"] = os.path.basename(pdf_path)
-            invoice_data["processed_at"] = datetime.utcnow().isoformat()
-            
-            logger.info(f"Invoice processing completed: {invoice_data.get('invoice_number')}")
+            invoice_data["processed_at"]   = datetime.utcnow().isoformat()
+
+            logger.info(f"Invoice processing completed: {invoice_data['invoice']['number']}")
             return invoice_data
-        
+
         except Exception as e:
             logger.error(f"Error processing invoice: {e}")
             raise
