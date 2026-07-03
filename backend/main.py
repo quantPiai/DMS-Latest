@@ -38,13 +38,13 @@ from plugins.plugin_manager.manager import PluginManager
 
 plugin_manager = PluginManager()
 
-# Initialize processors
-doc_processor = DocumentProcessor()
-rag_pipeline = InvoiceRAG()
+# Initialize plugins
+plugin_manager = PluginManager()
+
 
 # Initialize components
 doc_processor = DocumentProcessor()
-rag_pipeline = InvoiceRAG()
+rag_pipeline = InvoiceRAG(plugin_manager)
 
 
 @asynccontextmanager
@@ -122,9 +122,7 @@ async def upload_invoice(
         
         logger.info(f"Processing invoice: {file.filename}")
         # Antivirus Scan
-        from plugins.plugin_manager.manager import PluginManager
-
-        plugin_manager = PluginManager()
+        
 
         antivirus = plugin_manager.get_antivirus()
 
@@ -253,9 +251,8 @@ async def search_invoices(
         # Perform semantic search
         results = rag_pipeline.search_similar_invoices(
             query=query.query,
-            db_session=db,
+            vector_plugin=plugin_manager.get_pgvector(db),
             top_k=query.top_k or settings.TOP_K_RESULTS,
-            threshold=query.threshold or settings.SIMILARITY_THRESHOLD
         )
         
         return results
